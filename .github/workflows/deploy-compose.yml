@@ -6,7 +6,7 @@
 #   1. copies the repository's deploy directory there (files are overwritten, never deleted);
 #   2. writes the ENV_FILE secret to .env (mode 600);
 #   3. docker compose pull, then the optional pre-deploy command (e.g. migrations);
-#   4. starts the new version:
+#   4. starts the new version (only the services listed in `services` when it is set):
 #      - services listed in `rollout-services` are replaced without downtime by docker rollout
 #        (new container next to the old one, Traefik switches when it is healthy, old removed;
 #        if the new container never gets healthy, the old one keeps running and the job fails);
@@ -48,6 +48,12 @@
 #       with:
 #         image-tag: ${{ inputs.image-tag }}   # empty: this commit; sha-xxxxxxx: roll back
 #         rollout-services: app                # zero-downtime services, space-separated
+#         services: ""                         # optional subset to pull and restart; empty = all
+#
+# `services` lets a repository whose one image runs several services restart only those whose
+# code changed. Services outside the list keep running untouched (on the tag they already run)
+# and are only started when they are not running at all. Leave it empty for a rollback, so
+# every service moves to the given tag.
 
 name: Deploy with Docker Compose
 
@@ -72,6 +78,12 @@ on:
         default: ""
       rollout-services:
         description: Space-separated services replaced without downtime by docker rollout, in dependency order. Empty recreates every service.
+        type: string
+        default: ""
+      services:
+        description: >-
+          Space-separated subset of compose services to pull and restart (rollout services among
+          them keep zero downtime and their order). Empty pulls and restarts every service.
         type: string
         default: ""
       runner-label:
@@ -108,6 +120,7 @@ jobs:
         env:
           INPUT_TAG: ${{ inputs.image-tag }}
           INPUT_PROJECT: ${{ inputs.project }}
+          INPUT_SERVICES: ${{ inputs.services }}
         run: |
           repo="${GITHUB_REPOSITORY#*/}"
           project="${INPUT_PROJECT:-$repo}"
@@ -115,9 +128,16 @@ jobs:
           if [[ ! "$project" =~ ^[a-z0-9][a-z0-9_-]*$ ]]; then
             echo "::error::Invalid compose project name '$project'"; exit 1
           fi
+          read -ra services <<< "$INPUT_SERVICES"
+          for svc in "${services[@]}"; do
+            if [[ ! "$svc" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]]; then
+              echo "::error::Invalid service name '$svc'"; exit 1
+            fi
+          done
           {
             echo "project=$project"
             echo "dir=/srv/apps/$project"
+            echo "services=${services[*]}"
             echo "tag=${INPUT_TAG:-sha-${GITHUB_SHA::7}}"
           } >> "$GITHUB_OUTPUT"
 
@@ -153,7 +173,16 @@ jobs:
         env:
           IMAGE_TAG: ${{ steps.vars.outputs.tag }}
           COMPOSE_PROJECT_NAME: ${{ steps.vars.outputs.project }}
-        run: docker compose pull --quiet
+          SERVICES: ${{ steps.vars.outputs.services }}
+        shell: bash
+        run: |
+          read -ra only <<< "$SERVICES"
+          mapfile -t all < <(docker compose config --services)
+          for svc in "${only[@]}"; do
+            printf '%s\n' "${all[@]}" | grep -qxF "$svc" \
+              || { echo "::error::service '$svc' is not defined in compose.yml"; exit 1; }
+          done
+          docker compose pull --quiet "${only[@]}"
 
       - name: Pre-deploy
         if: inputs.pre-deploy != ''
@@ -173,21 +202,29 @@ jobs:
           COMPOSE_PROJECT_NAME: ${{ steps.vars.outputs.project }}
           WAIT_TIMEOUT: ${{ inputs.wait-timeout }}
           ROLLOUT_SERVICES: ${{ inputs.rollout-services }}
+          SERVICES: ${{ steps.vars.outputs.services }}
         run: |
-          read -ra rollout <<< "$ROLLOUT_SERVICES"
-          if [ "${#rollout[@]}" -eq 0 ]; then
+          read -ra rollout_all <<< "$ROLLOUT_SERVICES"
+          read -ra only <<< "$SERVICES"
+          if [ "${#rollout_all[@]}" -eq 0 ] && [ "${#only[@]}" -eq 0 ]; then
             docker compose up -d --remove-orphans --wait --wait-timeout "$WAIT_TIMEOUT"
             exit 0
           fi
 
           mapfile -t all < <(docker compose config --services)
-          for svc in "${rollout[@]}"; do
+          for svc in "${rollout_all[@]}"; do
             printf '%s\n' "${all[@]}" | grep -qxF "$svc" \
               || { echo "::error::rollout service '$svc' is not defined in compose.yml"; exit 1; }
           done
+          # Services to restart: the `services` subset, or every service when it is empty.
+          if [ "${#only[@]}" -gt 0 ]; then targets=("${only[@]}"); else targets=("${all[@]}"); fi
+          rollout=()
+          for svc in "${rollout_all[@]}"; do
+            if [[ " ${targets[*]} " == *" $svc "* ]]; then rollout+=("$svc"); fi
+          done
           others=()
-          for svc in "${all[@]}"; do
-            [[ " ${rollout[*]} " == *" $svc "* ]] || others+=("$svc")
+          for svc in "${targets[@]}"; do
+            [[ " ${rollout_all[*]} " == *" $svc "* ]] || others+=("$svc")
           done
 
           # 1. Other services: recreated only when their image or config changed.
@@ -201,7 +238,8 @@ jobs:
             docker rollout --timeout "$WAIT_TIMEOUT" "$svc"
             echo "::endgroup::"
           done
-          # 3. Remove containers of services no longer in compose.yml; running ones stay as they are.
+          # 3. Remove containers of services no longer in compose.yml and start any service that is
+          #    not running; running ones (also those outside `services`) stay as they are.
           docker compose up -d --no-recreate --remove-orphans
 
       - name: Show status and logs
@@ -223,4 +261,5 @@ jobs:
         env:
           PROJECT: ${{ steps.vars.outputs.project }}
           TAG: ${{ steps.vars.outputs.tag }}
-        run: echo "Deployed \`$PROJECT\` with image tag \`$TAG\`" >> "$GITHUB_STEP_SUMMARY"
+          SERVICES: ${{ steps.vars.outputs.services }}
+        run: echo "Deployed \`$PROJECT\` with image tag \`$TAG\`, services ${SERVICES:-all}" >> "$GITHUB_STEP_SUMMARY"
