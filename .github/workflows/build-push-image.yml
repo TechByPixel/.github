@@ -1,6 +1,8 @@
 # Shared image build for TechByPixel: builds linux/arm64 images (the VPS is an Ampere ARM
 # machine) on a native arm64 GitHub runner and pushes them to GHCR.
 #
+# A newer push to the same branch cancels the build still running for an older commit.
+#
 # Every image gets two tags: sha-<7-char commit sha> (what deploy-compose.yml deploys and
 # what a rollback points at) and latest. After the push, only the newest `keep-versions`
 # versions of each image are kept.
@@ -52,6 +54,11 @@ jobs:
     permissions:
       contents: read
       packages: write
+    # A newer push to the same branch cancels a build that is still running, so superseded
+    # commits do not spend Actions minutes. The cancelled run then skips its deploy.
+    concurrency:
+      group: build-${{ github.repository }}-${{ github.ref }}-${{ matrix.image.name || 'image' }}
+      cancel-in-progress: true
     strategy:
       fail-fast: true
       matrix:

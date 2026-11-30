@@ -5,9 +5,13 @@
 # What the job does, in /srv/apps/<project> on the VPS:
 #   1. copies the repository's deploy directory there (files are overwritten, never deleted);
 #   2. writes the ENV_FILE secret to .env (mode 600);
-#   3. docker compose pull, then the optional pre-deploy command (e.g. migrations),
-#      then docker compose up -d --remove-orphans --wait;
-#   4. removes images no container has used for 7 days.
+#   3. docker compose pull, then the optional pre-deploy command (e.g. migrations);
+#   4. starts the new version:
+#      - services listed in `rollout-services` are replaced without downtime by docker rollout
+#        (new container next to the old one, Traefik switches when it is healthy, old removed;
+#        if the new container never gets healthy, the old one keeps running and the job fails);
+#      - every other service (database, ...) is recreated by docker compose when it changed;
+#   5. removes images no container has used for 7 days.
 #
 # Conventions for the repository's deploy/compose.yml:
 #   - images are tagged with the variable IMAGE_TAG:
@@ -17,7 +21,22 @@
 #   - data lives in named volumes, never in bind mounts inside the deploy directory;
 #   - one-shot services (migrations) sit behind a profile so `up` does not start them, and are
 #     run by pre-deploy, e.g.: docker compose run --rm migrate
-#   - give long-running services a healthcheck, so --wait waits until they are healthy.
+#   - give long-running services a healthcheck, so the deploy waits until they are healthy.
+#
+# Extra conventions for services in `rollout-services`:
+#   - no `container_name` and no `ports` (two containers of the service run for a moment);
+#   - list them in dependency order (internal services before the gateways that call them);
+#   - a database migration must keep working with the previous version still running
+#     (add columns/tables first, drop or rename in a later deploy);
+#   - to finish in-flight requests, make the healthcheck fail when /tmp/drain exists and add
+#     the label below; docker rollout reads it from the OLD container, so it applies from the
+#     deploy after the one that adds it:
+#       healthcheck:
+#         test: test ! -f /tmp/drain && node -e "fetch('http://127.0.0.1:3000/').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"
+#         interval: 5s
+#         retries: 1
+#       labels:
+#         - docker-rollout.pre-stop-hook=touch /tmp/drain && sleep 10
 #
 # Usage, in the calling repository (store the whole .env in the repository secret ENV_FILE):
 #
@@ -28,6 +47,7 @@
 #       secrets: inherit
 #       with:
 #         image-tag: ${{ inputs.image-tag }}   # empty: this commit; sha-xxxxxxx: roll back
+#         rollout-services: app                # zero-downtime services, space-separated
 
 name: Deploy with Docker Compose
 
@@ -48,6 +68,10 @@ on:
         default: ""
       pre-deploy:
         description: Shell command run in the project folder after pull and before up (e.g. migrations).
+        type: string
+        default: ""
+      rollout-services:
+        description: Space-separated services replaced without downtime by docker rollout, in dependency order. Empty recreates every service.
         type: string
         default: ""
       runner-label:
@@ -143,11 +167,42 @@ jobs:
 
       - name: Start services
         working-directory: ${{ steps.vars.outputs.dir }}
+        shell: bash
         env:
           IMAGE_TAG: ${{ steps.vars.outputs.tag }}
           COMPOSE_PROJECT_NAME: ${{ steps.vars.outputs.project }}
           WAIT_TIMEOUT: ${{ inputs.wait-timeout }}
-        run: docker compose up -d --remove-orphans --wait --wait-timeout "$WAIT_TIMEOUT"
+          ROLLOUT_SERVICES: ${{ inputs.rollout-services }}
+        run: |
+          read -ra rollout <<< "$ROLLOUT_SERVICES"
+          if [ "${#rollout[@]}" -eq 0 ]; then
+            docker compose up -d --remove-orphans --wait --wait-timeout "$WAIT_TIMEOUT"
+            exit 0
+          fi
+
+          mapfile -t all < <(docker compose config --services)
+          for svc in "${rollout[@]}"; do
+            printf '%s\n' "${all[@]}" | grep -qxF "$svc" \
+              || { echo "::error::rollout service '$svc' is not defined in compose.yml"; exit 1; }
+          done
+          others=()
+          for svc in "${all[@]}"; do
+            [[ " ${rollout[*]} " == *" $svc "* ]] || others+=("$svc")
+          done
+
+          # 1. Other services: recreated only when their image or config changed.
+          if [ "${#others[@]}" -gt 0 ]; then
+            docker compose up -d --no-deps --wait --wait-timeout "$WAIT_TIMEOUT" "${others[@]}"
+          fi
+          # 2. Rollout services: new container next to the old one, switch once it is healthy.
+          #    A service that is not running yet (first deploy) is simply started.
+          for svc in "${rollout[@]}"; do
+            echo "::group::docker rollout $svc"
+            docker rollout --timeout "$WAIT_TIMEOUT" "$svc"
+            echo "::endgroup::"
+          done
+          # 3. Remove containers of services no longer in compose.yml; running ones stay as they are.
+          docker compose up -d --no-recreate --remove-orphans
 
       - name: Show status and logs
         if: failure()
