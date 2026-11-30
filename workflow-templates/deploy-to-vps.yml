@@ -7,6 +7,9 @@
 #   - repository secret ENV_FILE holding the whole runtime .env;
 #   - repository variables for build-time values (NEXT_PUBLIC_*), passed in `build-args`.
 #
+# Pushes that only touch the paths in paths-ignore start no build and no deploy. Remove a
+# pattern if the app ships those files (e.g. Markdown content rendered by the site).
+#
 # Roll back: Actions → Deploy → Run workflow, image-tag = an older sha-xxxxxxx.
 # That run skips the build and deploys the given tag.
 
@@ -15,6 +18,11 @@ name: Deploy
 on:
   push:
     branches: [$default-branch]
+    paths-ignore:
+      - "**.md"
+      - "plans/**"
+      - "docs/**"
+      - ".claude/**"
   workflow_dispatch:
     inputs:
       image-tag:
@@ -43,4 +51,6 @@ jobs:
     secrets: inherit
     with:
       image-tag: ${{ inputs.image-tag }}
+      # Services of deploy/compose.yml replaced without downtime, in dependency order.
+      rollout-services: app
       # pre-deploy: docker compose run --rm migrate
